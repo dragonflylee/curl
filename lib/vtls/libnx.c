@@ -62,6 +62,12 @@ struct libnx_ssl_backend_data {
 
 #define BACKEND ((struct libnx_ssl_backend_data *)connssl->backend)
 
+static void libnx_cleanup_backend(struct libnx_ssl_backend_data *backend)
+{
+  sslConnectionClose(&backend->conn);
+  sslContextClose(&backend->context);
+}
+
 /* ALPN is only needed when HTTP/2 is available */
 #ifdef USE_NGHTTP2
 #undef HAS_ALPN
@@ -301,8 +307,10 @@ libnx_connect_step1(struct Curl_cfilter *cf,
   }
 
   rc = sslCreateContext(&BACKEND->context, ssl_version);
-  if(R_FAILED(rc))
+  if(R_FAILED(rc)) {
+    failf(data, "libnx: sslCreateContext failed - 0x%X", R_VALUE(rc));
     return CURLE_SSL_CONNECT_ERROR;
+  }
 
   /* give application a chance to interfere with context set up. */
   if(data->set.ssl.fsslctx) {
@@ -310,6 +318,7 @@ libnx_connect_step1(struct Curl_cfilter *cf,
                                    data->set.ssl.fsslctxp);
     if(ret) {
       failf(data, "error signaled by ssl ctx callback");
+      libnx_cleanup_backend(BACKEND);
       return ret;
     }
   }
@@ -389,8 +398,12 @@ libnx_connect_step1(struct Curl_cfilter *cf,
   if(R_SUCCEEDED(rc)) {
     ret = socketSslConnectionSetSocketDescriptor(&BACKEND->conn, (int)sockfd);
     /* errno==ENOENT means ssl-service keeps the original fd; not an error. */
-    if(ret == -1 && errno != ENOENT)
+    if(ret == -1 && errno != ENOENT) {
+      failf(data, "libnx: socketSslConnectionSetSocketDescriptor failed - "
+            "ret: %d errno: %d", ret, errno);
+      libnx_cleanup_backend(BACKEND);
       return CURLE_SSL_CONNECT_ERROR;
+    }
   }
 
   /* Requires a successful SetSocketDescriptor above. The default is
@@ -433,7 +446,8 @@ libnx_connect_step1(struct Curl_cfilter *cf,
     rc = sslConnectionSetOption(&BACKEND->conn,
                                 SslOptionType_EnableAlpn, TRUE);
     if(R_FAILED(rc)) {
-      failf(data, "Failed enabling ALPN");
+      failf(data, "Failed enabling ALPN - libnx: 0x%X", R_VALUE(rc));
+      libnx_cleanup_backend(BACKEND);
       return CURLE_SSL_CONNECT_ERROR;
     }
 
@@ -454,14 +468,19 @@ libnx_connect_step1(struct Curl_cfilter *cf,
     rc = sslConnectionSetNextAlpnProto(&BACKEND->conn, protocols,
                                        size);
     if(R_FAILED(rc)) {
-      failf(data, "Failed setting ALPN protocols");
+      failf(data, "Failed setting ALPN protocols - libnx: 0x%X",
+            R_VALUE(rc));
+      libnx_cleanup_backend(BACKEND);
       return CURLE_SSL_CONNECT_ERROR;
     }
   }
 #endif
 
-  if(R_FAILED(rc))
+  if(R_FAILED(rc)) {
+    failf(data, "libnx: ssl connection setup failed - 0x%X", R_VALUE(rc));
+    libnx_cleanup_backend(BACKEND);
     return CURLE_SSL_CONNECT_ERROR;
+  }
 
   infof(data, "libnx: Connecting to %s:%d\n", hostname, cf->conn->remote_port);
 
@@ -520,8 +539,12 @@ static CURLcode libnx_connect_step2(struct Curl_cfilter *cf,
 
     if(R_VALUE(rc) == MAKERESULT(123, 207))
       return CURLE_PEER_FAILED_VERIFICATION;
-    else
+    else {
+      failf(data, "libnx: sslConnectionDoHandshake failed - 0x%X",
+            R_VALUE(rc));
+      libnx_cleanup_backend(BACKEND);
       return CURLE_SSL_CONNECT_ERROR;
+    }
   }
 
   if(out_size && total_certs) {
